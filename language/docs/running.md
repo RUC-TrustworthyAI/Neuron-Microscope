@@ -14,6 +14,20 @@ python -m pip install -r language/requirements/gpu.txt
 
 The measurement adapter shards complete dense-Qwen3 layers over the configured GPU group. Required memory depends on model size, captured prefixes and backward storage.
 
+## RelP activation checkpointing
+
+Use `--checkpoint-attribution` when CPU saved-tensor offload puts the host under memory pressure during RelP attribution.
+
+```bash
+python -m language --config workflow.local.json --output runs/example --checkpoint-attribution
+```
+
+The default, `"cpu"`, moves eligible tensors saved for backward to host memory. Checkpoint mode uses decoder block recomputation in place of CPU saved-tensor offload. The atlas and local graph edges rebuild the forward graph for each gradient query to bound the lifetime of recomputed tensors. This costs additional compute and can shift memory use from the host to the GPU. Weight placement, input prefixes and the RelP rules stay the same.
+
+To resume after a host out-of-memory failure during RelP attribution, add the flag to the original command and keep the same configuration and output directory. The flag affects pending attribution passes, and completed rows and graphs are reused. Newly computed atlas rows record their mode in `activation_offload`, and graph results record it in runtime telemetry. Pass the flag again when resuming in checkpoint mode. After upgrading the code, let any already-running shared GPU worker exit before using the flag.
+
+For a new investigation you can also set `settings.runtime.activation_offload` to `"checkpoint"` in the workflow configuration.
+
 ## Configure and run
 
 Create `workflow.local.json` from the [configuration example](workflow.md#run). Supply a local model, a canonical activation archive and a target activation-only report package as described in [Input data](data.md). The report package must contain measured static logit effects in `effects.json`.
@@ -21,6 +35,8 @@ Create `workflow.local.json` from the [configuration example](workflow.md#run). 
 The configuration generator sets the neuron, GPU group, shared GPU lock, API slot directory and measurement batch sizes. It also sets five rules per pole, two revisions and three Search rounds. `language/settings.json` supplies sampling and API settings, including `deepseek-flash`, `high` reasoning, endpoint URLs and token-price estimates. Reports identify the recorded model as `deepseek-v4.1-flash-1017`. Review the model identifier and prices for your endpoint.
 
 Set `DEEPSEEK_API_KEY` in the environment or point `NEURON_PAPER_API_KEY_FILE` to a local credential file. Keep credentials out of configuration files and Git. API records omit authentication headers.
+
+If the container reaches the API through an HTTP proxy, set `NEURON_PAPER_PROXY_FROM_ENV=1` when launching the workflow. The client then uses the container's `HTTPS_PROXY` or `https_proxy` and respects `NO_PROXY`. This environment setting works with an existing run configuration and output directory.
 
 ```bash
 python -m language --config workflow.local.json --output runs/example

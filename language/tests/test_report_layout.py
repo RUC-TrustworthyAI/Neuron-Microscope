@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
-from report_layout import headline,render,CIRCUIT,COLOURS,VERDICT_CODE,GRAPH_HELPERS
+from report_layout import headline,render,CIRCUIT,COLOURS,VERDICT_CODE,GRAPH_HELPERS,CRITICISM,refresh_criticism
 
 class LayoutTests(unittest.TestCase):
     def test_merge_relocates_bootstrap_after_earlier_layout_text_changes(self):
@@ -35,11 +35,13 @@ class LayoutTests(unittest.TestCase):
 
     def test_combined_peak_census_keeps_both_tails_and_inputs(self):
         import subprocess
-        script=(Path(__file__).resolve().parents[1]/'tools/peak_census_display.js').read_text()
+        template = (Path(__file__).resolve().parents[1] / 'analysis/report.html').read_text(encoding='utf-8')
+        script = template[template.index('function combinedPeakCensus('):template.index('function peakCensusFigure(')]
         script+="\nconst p={n:30,kinds:[{kind:'word',n:30}],tokens:[{token:' a',n:30}]},n={n:30,kinds:[{kind:'word',n:10},{kind:'digit',n:20}],tokens:[{token:' a',n:10},{token:'1',n:20}]}; const before=JSON.stringify([p,n]);const c=combinedPeakCensus(p,n);console.log(JSON.stringify({c,unchanged:before===JSON.stringify([p,n])}));"
         out=json.loads(subprocess.run(['node','-e',script],check=True,capture_output=True,text=True).stdout)
         self.assertTrue(out['unchanged'])
         self.assertEqual(out['c']['n'],60)
+        self.assertEqual(out['c']['caption'], '60 corpus peak positions · 30 positive and 30 negative.')
         self.assertEqual({x['kind']:x['n'] for x in out['c']['kinds']},{'word':40,'digit':20})
         self.assertEqual({x['token']:x['n'] for x in out['c']['tokens']},{' a':40,'1':20})
 
@@ -57,19 +59,152 @@ class LayoutTests(unittest.TestCase):
         result=subprocess.run(['node','-e',code],capture_output=True,text=True,check=True)
         self.assertEqual(json.loads(result.stdout),[33,32,'318',90,500])
 
+    def test_route_refresh_keeps_foldable_steering_and_saved_measurements(self):
+        import subprocess
+        from report import REPORT_TEMPLATE, TESTS, merge, source_bundle, update_route_prediction
+
+        rows = [
+            {'prompt': 'Prefix ', 'strength': 2, 'baseline': .9883, 'steered': .9971,
+             'note': "Next-token probability of '3'.",
+             'edit': {'position': 1, 'before': -40, 'after': -80},
+             'activation_context': {'text': 'Prefix continuation', 'activation': -40, 'peak_index': 1,
+                                    'token_activations': [{'token': 'Prefix', 'activation': 12},
+                                                          {'token': ' ', 'activation': -40},
+                                                          {'token': 'continuation', 'activation': 4}]}},
+            {'prompt': 'Measured ', 'strength': 2, 'baseline': .73, 'steered': .91,
+             'reference_token_id': 33, 'edit': {'position': 1, 'before': 50, 'after': 100},
+             'activation_context': {'text': 'Measured source suffix', 'activation': 42, 'peak_index': 1,
+                                    'token_activations': [{'token': 'Measured', 'activation': 20},
+                                                          {'token': ' ', 'activation': 42},
+                                                          {'token': 'source suffix', 'activation': 7}]}},
+            {'prompt': 'Legacy input', 'strength': 2, 'baseline': .23, 'steered': .4},
+        ]
+        exact = {'text': 'Measured ', 'activation': 50, 'peak_index': 1,
+                 'token_activations': [{'token': 'Measured', 'activation': 30}, {'token': ' ', 'activation': 50}]}
+        evidence = {'graph-1': {**rows[0]['activation_context'], 'text': 'Prefix ', 'activation': -41},
+                    'graph-2': exact}
+        template = REPORT_TEMPLATE.read_text(encoding='utf-8')
+        original = {'neuron': {'id': 'L1_N2'}, 'distribution': {'n_tokens': 100}, 'tests': {'steering': rows}}
+        initial, _ = merge(template.replace('__PAPER_DATA_bundle__', json.dumps(original)), {})
+        route = {'n': 1, 'accuracy': 1, 'rows': [{'id': 'saved', 'correct': True}]}
+        refreshed, _ = update_route_prediction(initial, route, load_steering_evidence=lambda: evidence)
+        page, bundle = update_route_prediction(refreshed, route, load_steering_evidence=lambda: evidence)
+        self.assertEqual(page, refreshed)
+        self.assertEqual(bundle['tests']['steering'], [rows[0], {**rows[1], 'baseline_context': exact}, rows[2]])
+        self.assertEqual(source_bundle(page)[0]['tests']['route_prediction'], route)
+
+        helpers = page[page.index('const POS ='):page.index('// Render the first n items')]
+        folding = page[page.index('// Exemplar display context:'):page.index('// 2. Exemplars')]
+        code = r"""
+class Element {
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.nodeType = 1; }
+  append(...kids) { this.children.push(...kids); }
+  setAttribute(name, value) { this[name] = value; }
+  addEventListener(name, handler) { this[name] = handler; }
+}
+const document = {createElement: tag => new Element(tag), createTextNode: text => ({nodeType: 3, text})};
+const walk = node => [node, ...(node.children || []).flatMap(walk)];
+const text = node => node.text ?? (node.children || []).map(text).join('');
+const fig = node => node, P = (...nodes) => $('p', null, ...nodes);
+let figures;
+const sec = (_id, _title, _intro, parts) => { figures = parts; };
+""" + 'const B = ' + json.dumps(bundle) + ';\n' + helpers + folding + TESTS.search(page)[0] + r"""
+const tables = figures.flatMap(walk).filter(node => node.className === 'steering-table');
+const rows = (tables[0] ? walk(tables[0]) : []).filter(node => node.tag === 'tr');
+const details = rows.slice(1).map(row => {
+  const input = row.children[0], fold = walk(input).find(node => node.tag === 'details');
+  const summary = fold?.children.find(node => node.tag === 'summary');
+  const peak = summary && walk(summary).find(node => node.className?.split(' ').includes('peak'));
+  const preview = summary && text(summary);
+  if (fold?.toggle) { fold.open = true; fold.toggle(); }
+  return {peak: peak && [text(peak), !!peak.style.background, peak.title], preview,
+    opened: fold?.children.filter(node => node !== summary).map(text).join(''),
+    input: text(input), values: row.children.slice(1).map(text)};
+});
+console.log(JSON.stringify({tables: tables.length, columns: rows.map(row => row.children.length), details,
+  route: figures.some(figure => text(figure).includes('Inspect 1 predictions'))}));
+"""
+        result = subprocess.run(['node', '-'], input=code, capture_output=True, text=True, encoding='utf-8', check=True)
+        displayed = json.loads(result.stdout)
+        self.assertEqual(displayed['tables'], 1)
+        self.assertEqual(displayed['columns'], [4, 4, 4, 4])
+        source, measured, legacy = displayed['details']
+        self.assertEqual(source['peak'], [' ', True, '-40'])
+        self.assertIn('Show full context', source['preview'])
+        self.assertNotIn('continuation', source['preview'])
+        self.assertIn('continuation', source['opened'])
+        self.assertIn('saved source trace', source['input'])
+        self.assertEqual(source['values'], ['2', '98.83%', '99.71%'])
+        self.assertEqual(measured['peak'], [' ', True, '50'])
+        self.assertNotIn('source suffix', measured['preview'])
+        self.assertIn('Source continuation after the input', measured['opened'])
+        self.assertIn('source suffix', measured['opened'])
+        self.assertEqual(measured['values'], ['2', '73.00%', '91.00%'])
+        self.assertIn('Legacy input', legacy['opened'])
+        self.assertTrue(displayed['route'])
+
     def test_criticism_uses_short_badges_and_preserves_legacy_decisions(self):
         import subprocess
-        values=['survived','narrowed','rejected','Survived with a narrower mechanism: measured qualification.',
+        values=['survived','narrowed','rejected','inconclusive','Survived with a narrower mechanism: measured qualification.',
                 'Partially supported and broadened: a qualified account.',
                 'Directionally supported but not sufficient to reproduce the extremes.',
                 'Partial support for output engagement.', 'Unknown decision']
         code=VERDICT_CODE+'\nconsole.log(JSON.stringify('+json.dumps(values)+'.map(verdictOf)));'
         result=subprocess.run(['node','-e',code],capture_output=True,text=True,check=True)
-        self.assertEqual(json.loads(result.stdout),['survived','narrowed','rejected','narrowed','narrowed','narrowed','narrowed',''])
+        self.assertEqual(json.loads(result.stdout),['survived','narrowed','rejected','inconclusive','narrowed','narrowed','narrowed','narrowed',''])
         html='// 8. Criticism: compact table, each row expands to the result and evidence.\nold();\n// 9. Appendix.\n'
         rendered=render(html)
         self.assertIn("P($('b',null,'Verdict. '),original)",rendered)
         self.assertEqual(render(rendered),rendered)
+
+    def test_criticism_uses_one_row_per_question_and_selects_linkable_evidence(self):
+        import subprocess
+        rows = [{'round': i, 'attack': f'Original {i}', 'verdict': 'narrowed',
+                 'prediction': 'Saved prediction', 'result': f'Saved result {i}',
+                 'evidence': [{'activation': i, 'text': f'Base evidence {i}'}]}
+                for i in range(1, 4)]
+        rows += [{'round': r, 'investigation_id': f'r{r}-i{i}',
+                  'criticism_ids': ['C1', 'C2'],
+                  'attack': f'Follow-up round {r}: Question {i}', 'verdict': 'survived',
+                  'prediction': 'Saved prediction', 'result': f'Saved result {r}.{i}',
+                  'evidence': [{'id': 'sample', 'activation': -i, 'text': f'Round {r} sample {i}'}]}
+                 for r in (1, 2) for i in range(1, 3)]
+        rows[5]['evidence'][0].update(selected={'token': ' et', 'position': 4},
+                                      score={'location': 'replacement_span'})
+        findings = {'C1': {'verdict': 'rejected', 'conclusion': 'Final conclusion for C1',
+                           'evidence_ids': ['criticism:r2-i1:sample', 'criticism:original-1:1']}}
+        code = ('const B={criticism:' + json.dumps(rows) + '};\n'
+                'const findings=' + json.dumps(findings) + ';\n') + r"""
+const before=JSON.stringify(B), has=x=>!!x?.length;
+const $=(tag,attrs,...children)=>({tag,attrs:attrs||{},children:children.flat().filter(x=>x!=null)});
+const P=(...children)=>$('p',null,...children), tile=value=>$('span',null,value);
+const document={getElementById:()=>({textContent:JSON.stringify(findings)})};
+let output; const sec=(id,title,intro,body)=>{output=body;};
+""" + CRITICISM + r"""
+const walk=node=>typeof node==='object'?[node,...node.children.flatMap(walk)]:[];
+const text=node=>typeof node==='object'?node.children.map(text).join(''):String(node);
+const questions=walk(output).filter(node=>node.attrs.class==='crow');
+const displayed=questions.map(row=>({id:row.attrs['data-criticism-id'],summary:text(row.children[0]),
+  evidence:walk(row).filter(node=>'data-criticism-sample' in node.attrs).map(node=>
+    [node.attrs['data-criticism-row'],node.attrs['data-criticism-sample'],text(node)])}));
+console.log(JSON.stringify({unchanged:before===JSON.stringify(B), displayed}));
+"""
+        value=json.loads(subprocess.run(['node','-e',code],capture_output=True,text=True,check=True).stdout)
+        self.assertTrue(value['unchanged'])
+        self.assertEqual([row['id'] for row in value['displayed']], ['C1', 'C2', 'C3'])
+        final, pending, baseline = value['displayed']
+        self.assertIn('rejectedOriginal 1Final conclusion for C1', final['summary'])
+        self.assertEqual(final['evidence'], [[5, 0, '-1Round 2 · r2-i1Round 2 sample 1'
+                                                   'Scored token " et" · position 4 (0-based) · replacement span'],
+                                             [0, 0, '1Original evidenceBase evidence 1']])
+        self.assertIn('Final judgment pending.', pending['summary'])
+        self.assertIn('narrowedOriginal 3Saved result 3', baseline['summary'])
+        head='<script id="bundle">'+json.dumps({'criticism':rows})+'</script>\n'
+        tail='// 9. Appendix.\nkeep_appendix();\nkeep_other_sections();\n'
+        folding="  foldExtra([...document.querySelectorAll('#criticism .crow')], 8, 'Additional criticism rounds');\n"
+        refreshed=refresh_criticism(head+'// 8. Criticism.\nold();\n'+tail+folding)
+        self.assertEqual(refreshed, head+CRITICISM+tail)
+        self.assertEqual(refresh_criticism(refreshed), refreshed)
 
     def test_circuit_uses_two_independent_slots(self):
         self.assertIn("table(G.upstream,",CIRCUIT)
