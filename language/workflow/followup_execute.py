@@ -1,6 +1,7 @@
 """Execute fixed specifications using existing measurements, without text extraction."""
 from contextlib import ExitStack
 from pathlib import Path
+import threading
 
 from .measure import Measurements
 from .state import lock
@@ -54,6 +55,7 @@ class Executor:
         self.config, self.root, self.timeline = config, Path(root), timeline
         self.options, self.excluded_documents = options, excluded_documents
         self.stack, self.runtime, self.tokenizer = ExitStack(), None, None
+        self._tokenizer_lock, self._gpu_lock = threading.Lock(), threading.Lock()
 
     def __enter__(self):
         return self
@@ -74,10 +76,11 @@ class Executor:
             from .followup_corpus import validate_spec
             validate_spec(spec)
         if action == 'contrast':
-            if self.tokenizer is None:
-                from transformers import AutoTokenizer
-                self.tokenizer = AutoTokenizer.from_pretrained(self.config['model'], local_files_only=True)
-            contrast_items(spec, self.tokenizer, identity, self.options['max_tokens'])
+            with self._tokenizer_lock:
+                if self.tokenizer is None:
+                    from transformers import AutoTokenizer
+                    self.tokenizer = AutoTokenizer.from_pretrained(self.config['model'], local_files_only=True)
+                contrast_items(spec, self.tokenizer, identity, self.options['max_tokens'])
 
     def execute(self, action, spec, identity):
         if action == 'corpus':
@@ -86,19 +89,24 @@ class Executor:
                           limit=self.options['natural_per_group'],
                           exclude_document_ids=self.excluded_documents)
         from common import Runtime, select_peak
-        items = contrast_items(spec, self.tokenizer, identity, self.options['max_tokens'])
-        if self.runtime is None:
-            layer, index = self.config['neuron'][1:].split('_N')
-            with ExitStack() as loading:
-                loading.enter_context(lock(self.config['gpu_lock']))
-                self.runtime = Runtime.load({'model': self.config['model'],
-                    'neuron': {'layer': int(layer), 'index': int(index)}, 'settings': self.config['settings']})
-                self.stack.enter_context(loading.pop_all())
-            from .state import write
-            write(self.root / 'runtime.json', {'identity': self.runtime.identity, 'versions': self.runtime.versions})
-        measure = Measurements(self.runtime, self.root / identity, self.timeline,
-                               batch_size=1, batch_tokens=self.options['max_tokens'])
-        rows = measure.texts(items, 'conditions')
+        with self._tokenizer_lock:
+            if self.tokenizer is None:
+                from transformers import AutoTokenizer
+                self.tokenizer = AutoTokenizer.from_pretrained(self.config['model'], local_files_only=True)
+            items = contrast_items(spec, self.tokenizer, identity, self.options['max_tokens'])
+        with self._gpu_lock:
+            if self.runtime is None:
+                layer, index = self.config['neuron'][1:].split('_N')
+                with ExitStack() as loading:
+                    loading.enter_context(lock(self.config['gpu_lock']))
+                    self.runtime = Runtime.load({'model': self.config['model'],
+                        'neuron': {'layer': int(layer), 'index': int(index)}, 'settings': self.config['settings']})
+                    self.stack.enter_context(loading.pop_all())
+                from .state import write
+                write(self.root / 'runtime.json', {'identity': self.runtime.identity, 'versions': self.runtime.versions})
+            measure = Measurements(self.runtime, self.root / identity, self.timeline,
+                                   batch_size=1, batch_tokens=self.options['max_tokens'])
+            rows = measure.texts(items, 'conditions')
         for item, row in zip(items, rows):
             row['scored_positions'] = item['positions']
             row['selected'] = select_peak([row['trace'][p] for p in item['positions']], item['score']['reduction'])

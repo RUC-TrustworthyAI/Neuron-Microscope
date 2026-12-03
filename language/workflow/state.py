@@ -3,6 +3,7 @@ import datetime
 import fcntl
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -14,7 +15,7 @@ def read(path):
 def write(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.tmp')
+    temp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     temp.write_text(json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + '\n')
     temp.replace(path)
 
@@ -46,6 +47,7 @@ def lock(path, blocking=True):
 class Timeline:
     def __init__(self, root):
         self.root = Path(root)
+        self._lock = threading.Lock()
         self.rows = read(self.root / 'timeline.json') if (self.root / 'timeline.json').exists() else []
 
     @contextlib.contextmanager
@@ -60,8 +62,10 @@ class Timeline:
             raise
         finally:
             row.update(end=time.time(), seconds=time.time() - start)
-            self.rows.append(row)
-            write(self.root / 'timeline.json', self.rows)
+            with self._lock:
+                self.rows.append(row)
+                write(self.root / 'timeline.json', self.rows)
 
     def status(self, phase, **extra):
-        write(self.root / 'status.json', {'phase': phase, 'updated_at': now(), 'pid': os.getpid(), **extra})
+        with self._lock:
+            write(self.root / 'status.json', {'phase': phase, 'updated_at': now(), 'pid': os.getpid(), **extra})

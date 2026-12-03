@@ -1,4 +1,5 @@
 """Plan and execute follow-up rounds while retaining all previous outcomes."""
+import concurrent.futures
 import re
 
 from . import followup_protocol as protocol, prompts
@@ -104,17 +105,21 @@ def rounds(client, executor, base, root, options, timeline):
             check=lambda output: protocol.check_plan(output, catalog),
             previous_schema=lambda: protocol.plan_schema(criticism_ids, list(catalog), evidence_limit=8))
         current = {'round': number, 'plan': plan, 'investigations': [], 'skipped_duplicates': []}
+        queued = []
         for index, question in enumerate(plan['investigations'], 1):
             key = re.sub(r'\W+', ' ', question['question'].casefold()).strip()
             if key in seen:
                 current['skipped_duplicates'].append(question)
                 continue
             seen.add(key)
-            identity = f'r{number}-i{index}'
-            timeline.status('investigating', round=number, investigation=identity)
-            record = investigate(client, executor, question, identity, root / identity,
-                                 catalog, context, options)
-            current['investigations'].append(record)
+            queued.append((f'r{number}-i{index}', question))
+        if queued:
+            timeline.status('investigating', round=number, investigations=[identity for identity, _ in queued])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(queued)) as pool:
+                current['investigations'] = list(pool.map(
+                    lambda item: investigate(client, executor, item[1], item[0], root / item[0],
+                                             catalog, context, options),
+                    queued))
         history.append(current)
         for record in current['investigations']:
             assessment = record.get('assessment', {})

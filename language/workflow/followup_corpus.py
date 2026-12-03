@@ -72,10 +72,16 @@ def validate_spec(spec):
         raise ValueError('Comparison groups must not use identical literal queries')
 
 
+NATIVE_CHANNELS = (
+    ['gate', 'value', 'product'],
+    ['gate_raw', 'value_raw', 'native_product'],
+)
+
+
 def _lookup(dataset, tokenizer, neuron, spec, *, seed=42, limit=12, exclude_document_ids=()):
     """Inject a lightweight tokenizer and archive for offline contract tests."""
     groups = spec['groups']
-    if dataset.manifest['channels'] != ['gate', 'value', 'product']:
+    if dataset.manifest['channels'] not in NATIVE_CHANNELS:
         raise ValueError('Corpus lookup requires native gate, value and product channels')
     excluded = set(map(str, exclude_document_ids))
     summaries = [{**group, 'matched_documents': 0, 'excluded_documents': 0,
